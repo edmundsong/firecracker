@@ -74,7 +74,7 @@ pub(crate) fn parse_patch_machine_config(body: &Body) -> Result<ParsedRequest, R
 #[cfg(test)]
 mod tests {
     use vmm::cpu_config::templates::StaticCpuTemplate;
-    use vmm::vmm_config::machine_config::HugePageConfig;
+    use vmm::vmm_config::machine_config::{GuestProtection, HugePageConfig};
 
     use super::*;
     use crate::api_server::parsed_request::tests::{depr_action_from_req, vmm_action_from_request};
@@ -83,6 +83,19 @@ mod tests {
     fn test_parse_get_machine_config_request() {
         parse_get_machine_config().unwrap();
         assert!(METRICS.get_api_requests.machine_cfg_count.count() > 0);
+    }
+
+    #[test]
+    fn test_parse_tdx_guest_protection() {
+        let body = r#"{"guest_protection":"tdx"}"#;
+        let parsed = parse_patch_machine_config(&Body::new(body)).unwrap();
+        assert_eq!(
+            vmm_action_from_request(parsed),
+            VmmAction::UpdateMachineConfiguration(MachineConfigUpdate {
+                guest_protection: Some(GuestProtection::Tdx),
+                ..Default::default()
+            })
+        );
     }
 
     #[test]
@@ -126,6 +139,7 @@ mod tests {
                 huge_pages: Some(expected),
                 pcie_hotplug_ports: Some(0),
                 mem_backend: Some(None),
+                guest_protection: Some(Default::default()),
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
             };
@@ -149,6 +163,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            guest_protection: Some(Default::default()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -172,6 +187,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            guest_protection: Some(Default::default()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -199,6 +215,7 @@ mod tests {
                 huge_pages: Some(HugePageConfig::None),
                 pcie_hotplug_ports: Some(0),
                 mem_backend: Some(None),
+                guest_protection: Some(Default::default()),
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
             };
@@ -228,6 +245,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            guest_protection: Some(Default::default()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };

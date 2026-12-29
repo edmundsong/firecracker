@@ -105,6 +105,9 @@ pub struct Fadt {
     hypervisor_vendor_id: [u8; 8],
 }
 
+/// Byte offset of the 64-bit DSDT pointer in the packed FADT.
+pub const FADT_X_DSDT_OFFSET: usize = std::mem::offset_of!(Fadt, x_dsdt);
+
 impl Fadt {
     pub fn new(oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32) -> Self {
         let header = SdtHeader::new(

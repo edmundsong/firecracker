@@ -32,6 +32,8 @@ pub struct PortIODeviceManager {
     pub stdio_serial: Arc<Mutex<SerialDevice>>,
     // BusDevice::I8042Device
     pub i8042: Arc<Mutex<I8042Device>>,
+    /// TDX VMs use split irqchip and do not support the legacy PIC routes.
+    pub tdx: bool,
 }
 
 impl PortIODeviceManager {
@@ -59,27 +61,33 @@ impl PortIODeviceManager {
             Self::SERIAL_PORT_ADDRESS,
             Self::SERIAL_PORT_SIZE,
         )?;
-        io_bus.insert(
-            self.i8042.clone(),
-            Self::I8042_KDB_DATA_REGISTER_ADDRESS,
-            Self::I8042_KDB_DATA_REGISTER_SIZE,
-        )?;
 
-        vm.register_irq(
-            self.stdio_serial
-                .lock()
-                .expect("Poisoned lock")
-                .serial
-                .interrupt_evt(),
-            Self::COM1_GSI,
-        )
-        .map_err(|e| LegacyDeviceError::EventFd(std::io::Error::from_raw_os_error(e.errno())))?;
+        if !self.tdx {
+            io_bus.insert(
+                self.i8042.clone(),
+                Self::I8042_KDB_DATA_REGISTER_ADDRESS,
+                Self::I8042_KDB_DATA_REGISTER_SIZE,
+            )?;
+            vm.register_irq(
+                self.stdio_serial
+                    .lock()
+                    .expect("Poisoned lock")
+                    .serial
+                    .interrupt_evt(),
+                Self::COM1_GSI,
+            )
+            .map_err(|e| {
+                LegacyDeviceError::EventFd(std::io::Error::from_raw_os_error(e.errno()))
+            })?;
 
-        vm.register_irq(
-            &self.i8042.lock().expect("Poisoned lock").kbd_interrupt_evt,
-            Self::KBD_EVT_GSI,
-        )
-        .map_err(|e| LegacyDeviceError::EventFd(std::io::Error::from_raw_os_error(e.errno())))?;
+            vm.register_irq(
+                &self.i8042.lock().expect("Poisoned lock").kbd_interrupt_evt,
+                Self::KBD_EVT_GSI,
+            )
+            .map_err(|e| {
+                LegacyDeviceError::EventFd(std::io::Error::from_raw_os_error(e.errno()))
+            })?;
+        }
 
         Ok(())
     }
@@ -171,6 +179,7 @@ mod tests {
             i8042: Arc::new(Mutex::new(
                 I8042Device::new(EventFd::new(libc::EFD_NONBLOCK).unwrap()).unwrap(),
             )),
+            tdx: false,
         };
         ldm.register_devices(&vm).unwrap();
     }

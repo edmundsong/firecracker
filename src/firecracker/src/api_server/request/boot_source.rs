@@ -32,6 +32,7 @@ mod tests {
         }"#;
         let same_body = BootSourceConfig {
             kernel_image_path: String::from("/foo/bar"),
+            firmware_file_path: None,
             initrd_path: Some(String::from("/bar/foo")),
             boot_args: Some(String::from("foobar")),
         };

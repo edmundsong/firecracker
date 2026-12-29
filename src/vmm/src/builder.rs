@@ -5,6 +5,8 @@
 
 use std::fmt::Debug;
 use std::io;
+#[cfg(target_arch = "x86_64")]
+use std::io::Read;
 use std::os::unix::io::AsRawFd;
 #[cfg(feature = "gdb")]
 use std::sync::mpsc;
@@ -15,10 +17,14 @@ use linux_loader::cmdline::Cmdline as LoaderKernelCmdline;
 use userfaultfd::Uffd;
 use utils::time::TimestampUs;
 use vm_allocator::AllocPolicy;
+#[cfg(target_arch = "x86_64")]
+use vm_memory::{Bytes, GuestMemoryRegion};
 use vm_memory::{GuestAddress, GuestMemoryBackend};
 
 #[cfg(target_arch = "aarch64")]
 use crate::Vcpu;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::x86_64::configure_vcpus_for_tdx_boot;
 use crate::arch::{ConfigurationError, configure_system_for_boot, load_kernel};
 #[cfg(target_arch = "aarch64")]
 use crate::construct_kvm_mpidrs;
@@ -49,12 +55,18 @@ use crate::persist::{MicrovmState, MicrovmStateError};
 use crate::resources::{ResourcesError, VmResources};
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Persist;
+#[cfg(target_arch = "x86_64")]
+use crate::tdx::hob::build_td_hob_with_extensions;
+#[cfg(target_arch = "x86_64")]
+use crate::tdx::tdvf::{TdvfImage, TdvfSectionType};
 use crate::utils::{u32_mib_to_bytes, u64_to_usize};
 use crate::vmm_config::boot_source::{
     DEFAULT_KERNEL_CMDLINE, append_root_device_cmdline, build_cmdline,
 };
 use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
+#[cfg(target_arch = "x86_64")]
+use crate::vmm_config::machine_config::GuestProtection;
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::snapshot::MemBackendType;
@@ -84,6 +96,9 @@ pub enum StartMicrovmError {
     AttachDevice(#[from] AttachDeviceError),
     /// System configuration error: {0}
     ConfigureSystem(#[from] ConfigurationError),
+    #[cfg(target_arch = "x86_64")]
+    /// Failed to create the minimal TDX ACPI tables: {0}
+    CreateTdxAcpi(#[from] crate::acpi::AcpiError),
     /// Failed to create device manager: {0}
     CreateDeviceManager(#[from] DeviceManagerCreateError),
     /// Failed to create guest config: {0}
@@ -112,6 +127,53 @@ pub enum StartMicrovmError {
     KernelCmdline(String),
     /// Kvm error: {0}
     Kvm(#[from] KvmError),
+    #[cfg(target_arch = "x86_64")]
+    /// The host KVM stack does not advertise Intel TDX VM support.
+    TdxUnsupportedHost,
+    #[cfg(target_arch = "x86_64")]
+    /// TDX boot data is missing: {0}
+    TdxBootDataMissing(&'static str),
+    #[cfg(target_arch = "x86_64")]
+    /// Failed to read the TDVF image: {0}
+    TdxFirmwareRead(io::Error),
+    #[cfg(target_arch = "x86_64")]
+    /// Failed to read TDX boot data: {0}
+    TdxBootDataRead(io::Error),
+    #[cfg(target_arch = "x86_64")]
+    /// Invalid TD-Shim image: {0}
+    TdxFirmwareFormat(String),
+    #[cfg(target_arch = "x86_64")]
+    /// Invalid TDX kernel image: {0}
+    TdxKernelFormat(String),
+    #[cfg(target_arch = "x86_64")]
+    /// Invalid TDX kernel command line: {0}
+    TdxCommandLineFormat(String),
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "x86_64")]
+    /// Failed to construct TD HOB: {0}
+    TdxHob(String),
+    #[cfg(target_arch = "x86_64")]
+    /// TDX kernel payload has {actual} bytes, but the TD-Shim payload section holds only {available} bytes.
+    TdxPayloadTooLarge {
+        /// Kernel payload size.
+        actual: usize,
+        /// TD-Shim payload section capacity.
+        available: u64,
+    },
+    #[cfg(target_arch = "x86_64")]
+    /// TDX command line has {actual} bytes, but the TD-Shim parameter section holds only {available} bytes.
+    TdxCmdlineTooLarge {
+        /// NUL-terminated command line size.
+        actual: usize,
+        /// TD-Shim parameter section capacity.
+        available: u64,
+    },
+    #[cfg(target_arch = "x86_64")]
+    /// Invalid TDX launch ordering: {0}
+    TdxLaunchOrder(String),
+    #[cfg(target_arch = "x86_64")]
+    /// Failed to access TDVF guest memory: {0}
+    TdxGuestMemory(vm_memory::GuestMemoryError),
     /// Cannot load command line string: {0}
     LoadCommandline(linux_loader::loader::Error),
     /// Cannot hand guest memory to the memory backend: {0}
@@ -169,6 +231,268 @@ fn kvm_vcpu_count(machine_config: &MachineConfig) -> Result<u8, StartMicrovmErro
         .expect("vcpu_count validated <= MAX_SUPPORTED_KVM_VCPUS"))
 }
 
+#[cfg(target_arch = "x86_64")]
+fn read_file_to_vec(file: &std::fs::File) -> io::Result<Vec<u8>> {
+    let mut file = file.try_clone()?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(contents)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn build_tdx_microvm_for_boot(
+    instance_info: &InstanceInfo,
+    vm_resources: &VmResources,
+    event_manager: &mut EventManager,
+    seccomp_filters: &BpfThreadMap,
+) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
+    let mut launch_sequence = crate::tdx::TdxLaunchSequence::default();
+    let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
+    let boot_config = vm_resources
+        .boot_source
+        .builder
+        .as_ref()
+        .ok_or(StartMicrovmError::MissingKernelConfig)?;
+    let firmware_file =
+        boot_config
+            .firmware_file
+            .as_ref()
+            .ok_or(StartMicrovmError::TdxBootDataMissing(
+                "TD-Shim firmware image",
+            ))?;
+    let firmware_bytes =
+        read_file_to_vec(firmware_file).map_err(StartMicrovmError::TdxFirmwareRead)?;
+    let tdvf = TdvfImage::parse(firmware_bytes)
+        .map_err(|error| StartMicrovmError::TdxFirmwareFormat(error.to_string()))?;
+    let kernel =
+        read_file_to_vec(&boot_config.kernel_file).map_err(StartMicrovmError::TdxBootDataRead)?;
+    crate::tdx::boot::validate_bzimage(&kernel)
+        .map_err(|error| StartMicrovmError::TdxKernelFormat(error.to_string()))?;
+    if boot_config.initrd_file.is_some() {
+        return Err(StartMicrovmError::TdxBootDataMissing(
+            "external initrd (TD-Shim profile requires a kernel with built-in initramfs)",
+        ));
+    }
+    let boot_args = vm_resources
+        .boot_source
+        .config
+        .boot_args
+        .as_deref()
+        .unwrap_or(crate::vmm_config::boot_source::DEFAULT_TDX_KERNEL_CMDLINE);
+    let boot_args = crate::tdx::boot::prepare_cmdline(boot_args)
+        .map_err(|error| StartMicrovmError::TdxCommandLineFormat(error.to_string()))?;
+
+    let (guest_memory, _memfd_backing) = vm_resources
+        .allocate_guest_memory()
+        .map_err(StartMicrovmError::GuestMemory)?;
+    let guest_ram = guest_memory
+        .iter()
+        .map(|region| {
+            (
+                region.start_addr(),
+                usize::try_from(region.len()).expect("guest region fits usize"),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let cpu_template = vm_resources
+        .machine_config
+        .cpu_template
+        .get_cpu_template()?;
+    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
+    if !kvm.supports_tdx_vm() {
+        return Err(StartMicrovmError::TdxUnsupportedHost);
+    }
+    let mut vm = KvmVm::new_tdx(kvm)?;
+    launch_sequence
+        .advance(crate::tdx::TdxLaunchStage::VmInitialized)
+        .map_err(|error| StartMicrovmError::TdxLaunchOrder(error.to_string()))?;
+    let tdvf_end = tdvf
+        .sections
+        .iter()
+        .map(|section| section.guest_address + section.size)
+        .max()
+        .unwrap_or(0);
+    vm.register_tdx_dram_memory_regions(guest_memory, tdvf_end)?;
+
+    let hob_section = tdvf
+        .sections
+        .iter()
+        .find(|section| section.section_type == TdvfSectionType::TdHob)
+        .expect("TD-Shim parser requires a TD HOB section");
+    let payload_section = tdvf
+        .sections
+        .iter()
+        .find(|section| section.section_type == TdvfSectionType::Payload)
+        .expect("TD-Shim parser requires a payload section");
+    let payload_param_section = tdvf
+        .sections
+        .iter()
+        .find(|section| section.section_type == TdvfSectionType::PayloadParam)
+        .expect("TD-Shim parser requires a payload-parameter section");
+    if u64::try_from(kernel.len()).expect("kernel length fits u64") > payload_section.size {
+        return Err(StartMicrovmError::TdxPayloadTooLarge {
+            actual: kernel.len(),
+            available: payload_section.size,
+        });
+    }
+    if u64::try_from(boot_args.len()).expect("command line length fits u64")
+        > payload_param_section.size
+    {
+        return Err(StartMicrovmError::TdxCmdlineTooLarge {
+            actual: boot_args.len(),
+            available: payload_param_section.size,
+        });
+    }
+    let tdvf_reserved = tdvf
+        .sections
+        .iter()
+        .map(|section| section.guest_address..section.guest_address + section.size)
+        .collect::<Vec<_>>();
+    let acpi = crate::acpi::build_minimal_tdx_acpi(vcpu_count)
+        .map_err(StartMicrovmError::CreateTdxAcpi)?;
+    crate::logger::info!(
+        "TDX MADT: vcpus={vcpu_count}, length={}, checksum=0x{:02x}",
+        acpi.madt.len(),
+        acpi.madt[9]
+    );
+    let hob = build_td_hob_with_extensions(
+        GuestAddress(hob_section.guest_address),
+        usize::try_from(hob_section.size).expect("TD HOB size fits usize"),
+        &guest_ram,
+        &tdvf_reserved,
+        Some(payload_section.guest_address),
+        &[acpi.madt],
+    )
+    .map_err(|error| StartMicrovmError::TdxHob(error.to_string()))?;
+
+    // The TD-Shim metadata can place HOB/temp-memory sections outside ordinary RAM.
+    // Ensure every section has a registered private memslot before populating it.
+    for section in &tdvf.sections {
+        let guest_address = GuestAddress(section.guest_address);
+        let section_size =
+            usize::try_from(section.size).expect("TDVF section size fits the guest address space");
+        if vm
+            .guest_memory()
+            .get_slice(guest_address, section_size)
+            .is_err()
+        {
+            let staging_region = vm_resources
+                .allocate_memory_region(guest_address, section_size, None)
+                .map_err(StartMicrovmError::GuestMemory)?;
+            vm.register_tdx_firmware_region(staging_region)?;
+        }
+    }
+
+    for section in &tdvf.sections {
+        let guest_address = GuestAddress(section.guest_address);
+        let section_size =
+            usize::try_from(section.size).expect("TDVF section size fits the guest address space");
+        match section.section_type {
+            TdvfSectionType::BootFirmware | TdvfSectionType::ConfigFirmware => {
+                if let Some(data) = tdvf.section_data(section) {
+                    vm.guest_memory()
+                        .write_slice(data, guest_address)
+                        .map_err(StartMicrovmError::TdxGuestMemory)?;
+                }
+            }
+            TdvfSectionType::TdHob => {
+                vm.guest_memory()
+                    .write_slice(&hob, guest_address)
+                    .map_err(StartMicrovmError::TdxGuestMemory)?;
+            }
+            TdvfSectionType::TemporaryMemory => {
+                vm.guest_memory()
+                    .get_slice(guest_address, section_size)
+                    .map_err(StartMicrovmError::TdxGuestMemory)?;
+            }
+            TdvfSectionType::Payload => {
+                vm.guest_memory()
+                    .write_slice(&kernel, guest_address)
+                    .map_err(StartMicrovmError::TdxGuestMemory)?;
+            }
+            TdvfSectionType::PayloadParam => {
+                vm.guest_memory()
+                    .write_slice(&boot_args, guest_address)
+                    .map_err(StartMicrovmError::TdxGuestMemory)?;
+            }
+            TdvfSectionType::PermanentMemory => {
+                unreachable!("TD-Shim parser rejects permanent memory sections for this profile")
+            }
+        }
+    }
+
+    let kvm_vm = Arc::new(vm);
+    let vm = Vm::Kvm(kvm_vm.clone());
+    let mut vcpus = kvm_vm.create_vcpus(vcpu_count)?;
+    launch_sequence
+        .advance(crate::tdx::TdxLaunchStage::VcpusCreated)
+        .map_err(|error| StartMicrovmError::TdxLaunchOrder(error.to_string()))?;
+    configure_vcpus_for_tdx_boot(
+        &kvm_vm,
+        &mut vcpus,
+        vcpu_count,
+        vm_resources.machine_config.smt,
+    )?;
+    launch_sequence
+        .advance(crate::tdx::TdxLaunchStage::VcpusConfigured)
+        .map_err(|error| StartMicrovmError::TdxLaunchOrder(error.to_string()))?;
+    kvm_vm.initialize_tdx_vcpus(&vcpus, hob_section.guest_address)?;
+    launch_sequence
+        .advance(crate::tdx::TdxLaunchStage::VcpusInitialized)
+        .map_err(|error| StartMicrovmError::TdxLaunchOrder(error.to_string()))?;
+
+    let device_manager = DeviceManager::new(
+        event_manager,
+        kvm_vm.vcpus_exit_evt(),
+        &kvm_vm,
+        vm_resources.serial_out_path.as_ref(),
+        vm_resources.serial_rate_limiter(),
+        false,
+        0,
+        seccomp_filters.get("blk_worker").cloned(),
+    )?;
+    for section in &tdvf.sections {
+        let measure = section.measure;
+        kvm_vm.initialize_tdx_private_region(
+            &vcpus[0],
+            GuestAddress(section.guest_address),
+            section.size,
+            measure,
+        )?;
+    }
+    launch_sequence
+        .advance(crate::tdx::TdxLaunchStage::InitialMemoryInitialized)
+        .map_err(|error| StartMicrovmError::TdxLaunchOrder(error.to_string()))?;
+    kvm_vm.finalize_tdx_vm()?;
+    launch_sequence
+        .advance(crate::tdx::TdxLaunchStage::Finalized)
+        .map_err(|error| StartMicrovmError::TdxLaunchOrder(error.to_string()))?;
+    debug_assert!(launch_sequence.is_finalized());
+
+    let vmm = Arc::new(Mutex::new(Vmm {
+        instance_info: instance_info.clone(),
+        machine_config: vm_resources.machine_config.clone(),
+        boot_source_config: vm_resources.boot_source.config.clone(),
+        shutdown_exit_code: None,
+        vm,
+        device_manager,
+        can_create_diff_snapshots: false,
+    }));
+    kvm_vm
+        .start_vcpus(
+            vcpus,
+            seccomp_filters
+                .get("vcpu")
+                .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vcpu".to_string()))?
+                .clone(),
+        )
+        .map_err(VmmError::VcpuStart)?;
+    vmm.lock().expect("Poisoned lock").instance_info.state = VmState::Paused;
+    event_manager.add_subscriber(vmm.clone());
+    Ok(vmm)
+}
+
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
 ///
 /// The built microVM and all the created vCPUs start off in the paused state.
@@ -183,6 +507,16 @@ pub fn build_microvm_for_boot(
     // Timestamp for measuring microVM boot duration.
     let request_ts = TimestampUs::default();
     vm_resources.validate()?;
+
+    #[cfg(target_arch = "x86_64")]
+    if vm_resources.machine_config.guest_protection == GuestProtection::Tdx {
+        return build_tdx_microvm_for_boot(
+            instance_info,
+            vm_resources,
+            event_manager,
+            seccomp_filters,
+        );
+    }
 
     // Reject an out-of-range vCPU count before doing any work for the boot.
     let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;

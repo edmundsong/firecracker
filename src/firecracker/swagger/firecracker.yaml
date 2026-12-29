@@ -1293,7 +1293,14 @@ definitions:
         description: Kernel boot arguments
       initrd_path:
         type: string
-        description: Host level path to the initrd image used to boot the guest
+        description: >-
+          Host level path to the initrd image used to boot the guest. Not
+          supported for TDX guests using the TD-Shim boot profile.
+      firmware_file_path:
+        type: string
+        description: >-
+          Host level path to a TD-Shim firmware image. Required when
+          guest_protection is "tdx" and rejected for ordinary KVM guests.
       kernel_image_path:
         type: string
         description: Host level path to the kernel image used to boot the guest
@@ -1877,6 +1884,16 @@ definitions:
           removes a previously set backend. On a microVM restored from a
           snapshot, a `GET` reports the backend given to `PUT /snapshot/load`,
           which can be of any type.
+      guest_protection:
+        type: string
+        enum:
+          - none
+          - tdx
+        default: none
+        description: >-
+          Guest protection mode. `tdx` launches an x86_64 KVM microVM as an
+          Intel Trust Domain and requires a TD-Shim firmware image in the
+          boot source.
 
   MemoryBackend:
     type: object

@@ -2037,6 +2037,138 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "KVM_CHECK_EXTENSION for TDX VM types and private-memory capabilities",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 44547,
+                        "comment": "KVM_CHECK_EXTENSION"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 231,
+                        "comment": "KVM_CAP_USER_MEMORY2"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "KVM_CHECK_EXTENSION for TDX private-memory capabilities",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 44547,
+                        "comment": "KVM_CHECK_EXTENSION"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 233,
+                        "comment": "KVM_CAP_MEMORY_ATTRIBUTES"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "KVM_CHECK_EXTENSION for TDX private-memory capabilities",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 44547,
+                        "comment": "KVM_CHECK_EXTENSION"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 234,
+                        "comment": "KVM_CAP_GUEST_MEMFD"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "KVM_CHECK_EXTENSION for Intel TDX VM support",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 44547,
+                        "comment": "KVM_CHECK_EXTENSION"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 235,
+                        "comment": "KVM_CAP_VM_TYPES"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Create a TDX guest_memfd",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3225464532,
+                        "comment": "KVM_CREATE_GUEST_MEMFD"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Register a TDX guest_memfd-backed memory region",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1084272201,
+                        "comment": "KVM_SET_USER_MEMORY_REGION2"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Mark TDX guest memory private",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075883730,
+                        "comment": "KVM_SET_MEMORY_ATTRIBUTES"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Initialize and finalize TDX VM/vCPU state",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3221794490,
+                        "comment": "KVM_MEMORY_ENCRYPT_OP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "args": [
                     {
                         "index": 1,

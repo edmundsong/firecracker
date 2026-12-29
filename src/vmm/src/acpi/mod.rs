@@ -15,7 +15,12 @@ use crate::logger::{debug, error};
 use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
 use crate::vstate::resources::ResourceAllocator;
 
+#[cfg(target_arch = "x86_64")]
+mod tdx;
 mod x86_64;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use tdx::build_minimal_tdx_acpi;
 
 // Our (Original Equipment Manufacturer" (OEM) name. OEM is how ACPI names the manufacturer of the
 // hardware that is exposed to the OS, through ACPI tables. The OEM name is passed in every ACPI
@@ -37,6 +42,12 @@ pub enum AcpiError {
     VmAllocator(#[from] vm_allocator::Error),
     /// ACPI tables error: {0}
     AcpiTables(#[from] acpi_tables::AcpiError),
+    /// Failed to allocate temporary memory for TDX ACPI data: {0}
+    Memory(#[from] crate::vstate::memory::MemoryError),
+    /// Failed to assemble temporary TDX ACPI memory: {0}
+    GuestMemory(#[from] vm_memory::GuestMemoryError),
+    /// Failed to assemble temporary TDX ACPI regions: {0}
+    GuestMemoryRegions(#[from] vm_memory::GuestRegionCollectionError),
     /// Error creating AML bytecode: {0}
     AmlError(#[from] aml::AmlError),
 }

@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
+#[cfg(target_arch = "x86_64")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -18,9 +20,18 @@ use kvm_bindings::{
     KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_MSI_VALID_DEVID, KvmIrqRouting,
     kvm_irq_routing_entry, kvm_userspace_memory_region,
 };
+#[cfg(target_arch = "x86_64")]
+use kvm_bindings::{
+    KVM_MEM_GUEST_MEMFD, KVM_MEMORY_ATTRIBUTE_PRIVATE, kvm_create_guest_memfd,
+    kvm_memory_attributes, kvm_userspace_memory_region2,
+};
+#[cfg(target_arch = "x86_64")]
+use kvm_ioctls::Cap;
 use kvm_ioctls::VmFd;
 use serde::{Deserialize, Serialize};
 use userfaultfd::Uffd;
+#[cfg(target_arch = "x86_64")]
+use vm_memory::Address;
 use vm_memory::{GuestMemoryBackend, WriteVolatile};
 use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
@@ -37,6 +48,8 @@ use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
+#[cfg(target_arch = "x86_64")]
+use crate::vstate::memory::{GuestAddress, GuestMemorySlot};
 use crate::vstate::memory::{
     GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState, GuestRegionMmap,
     GuestRegionMmapExt, MemoryError,
@@ -120,6 +133,24 @@ pub enum VmError {
     EventFd(std::io::Error),
     /// Failed to create vcpu: {0}
     CreateVcpu(VcpuError),
+    /// Failed to initialize a TDX vCPU: {0}
+    TdxVcpuInit(String),
+    /// Failed to finalize a TDX VM: {0}
+    TdxFinalize(String),
+    /// TDX host KVM does not support the required memory feature: {0}
+    TdxMemoryCapability(&'static str),
+    /// TDX firmware memory range exceeds the private-memory backing file.
+    TdxFirmwareMemoryRange,
+    /// Firmware memory regions require a TDX VM.
+    TdxFirmwareRegionOnNonTdx,
+    /// Failed to create TDX guest memory: {0}
+    TdxGuestMemfd(kvm_ioctls::Error),
+    /// Failed to register private TDX guest memory: {0}
+    TdxMemoryRegion(kvm_ioctls::Error),
+    /// Failed to mark guest memory private: {0}
+    TdxMemoryAttributes(kvm_ioctls::Error),
+    /// Failed to access initial TDX guest memory: {0}
+    TdxGuestMemory(vm_memory::GuestMemoryError),
     /// The number of configured slots is bigger than the maximum reported by KVM: {0}
     NotEnoughMemorySlots(u32),
     /// Failed to add a memory region: {0}
@@ -172,6 +203,11 @@ impl Vm {
 impl KvmVm {
     /// Create a KVM VM
     pub fn create_common(kvm: Kvm) -> Result<VmCommon, VmError> {
+        Self::create_common_with_vm_type(kvm, None)
+    }
+
+    /// Create a KVM VM with an optional architecture-specific VM type.
+    pub fn create_common_with_vm_type(kvm: Kvm, vm_type: Option<u64>) -> Result<VmCommon, VmError> {
         // It is known that KVM_CREATE_VM occasionally fails with EINTR on heavily loaded machines
         // with many VMs.
         //
@@ -195,7 +231,11 @@ impl KvmVm {
         const MAX_ATTEMPTS: u32 = 5;
         let mut attempt = 1;
         let fd = loop {
-            match kvm.fd.create_vm() {
+            let create_vm = match vm_type {
+                Some(vm_type) => kvm.fd.create_vm_with_type(vm_type),
+                None => kvm.fd.create_vm(),
+            };
+            match create_vm {
                 Ok(fd) => break fd,
                 Err(e) if e.errno() == libc::EINTR && attempt < MAX_ATTEMPTS => {
                     info!("Attempt #{attempt} of KVM_CREATE_VM returned EINTR");
@@ -499,7 +539,13 @@ impl KvmVm {
             .slots()
             .try_for_each(|(ref slot, plugged)| match plugged {
                 // if the slot is plugged, add it to kvm user memory regions
-                true => self.set_user_memory_region(slot.into()),
+                true => {
+                    #[cfg(target_arch = "x86_64")]
+                    if self.is_tdx() {
+                        return self.set_tdx_memory_region(slot);
+                    }
+                    self.set_user_memory_region(slot.into())
+                }
                 // if the slot is not plugged, protect accesses to it
                 false => slot.protect(true).map_err(VmError::MemoryError),
             })?;
@@ -514,6 +560,38 @@ impl KvmVm {
         &mut self,
         regions: Vec<GuestRegionMmap>,
     ) -> Result<(), VmError> {
+        #[cfg(target_arch = "x86_64")]
+        let minimum_end = crate::arch::x86_64::layout::FIRST_ADDR_PAST_32BITS;
+        #[cfg(target_arch = "aarch64")]
+        let minimum_end = 0;
+        self.register_dram_memory_regions_with_minimum_end(regions, minimum_end)
+    }
+
+    /// Register TDX DRAM and size the private backing file for the TDVF sections.
+    #[cfg(target_arch = "x86_64")]
+    pub fn register_tdx_dram_memory_regions(
+        &mut self,
+        regions: Vec<GuestRegionMmap>,
+        tdvf_end: u64,
+    ) -> Result<(), VmError> {
+        if !self.is_tdx() {
+            return Err(VmError::TdxFirmwareRegionOnNonTdx);
+        }
+        self.register_dram_memory_regions_with_minimum_end(regions, tdvf_end)
+    }
+
+    fn register_dram_memory_regions_with_minimum_end(
+        &mut self,
+        regions: Vec<GuestRegionMmap>,
+        minimum_end: u64,
+    ) -> Result<(), VmError> {
+        #[cfg(target_arch = "aarch64")]
+        let _ = minimum_end;
+        #[cfg(target_arch = "x86_64")]
+        if self.is_tdx() {
+            self.create_tdx_guest_memfd(&regions, minimum_end)?;
+        }
+
         for region in regions {
             let next_slot = self
                 .next_kvm_slot(1)
@@ -526,6 +604,131 @@ impl KvmVm {
         }
 
         Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn create_tdx_guest_memfd(
+        &mut self,
+        regions: &[GuestRegionMmap],
+        minimum_end: u64,
+    ) -> Result<(), VmError> {
+        for (capability, name) in [
+            (Cap::GuestMemfd, "KVM_CAP_GUEST_MEMFD"),
+            (Cap::UserMemory2, "KVM_CAP_USER_MEMORY2"),
+            (Cap::MemoryAttributes, "KVM_CAP_MEMORY_ATTRIBUTES"),
+        ] {
+            if !self.fd().check_extension(capability) {
+                return Err(VmError::TdxMemoryCapability(name));
+            }
+        }
+
+        let ram_end = regions
+            .iter()
+            .map(|region| region.start_addr().raw_value().checked_add(region.len()))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|ends| ends.into_iter().max())
+            .ok_or(VmError::MemoryError(MemoryError::OffsetTooLarge))?;
+        // TDVF firmware sections commonly live in the reserved 32-bit address
+        // space near 4 GiB, outside the ordinary guest DRAM memslots.
+        let size = ram_end
+            .max(crate::arch::x86_64::layout::FIRST_ADDR_PAST_32BITS)
+            .max(minimum_end);
+        let guest_memfd = self
+            .fd()
+            .create_guest_memfd(kvm_create_guest_memfd {
+                size,
+                flags: 0,
+                reserved: [0; 6],
+            })
+            .map_err(VmError::TdxGuestMemfd)?;
+        // SAFETY: `create_guest_memfd` returned a newly owned KVM guest_memfd.
+        self.tdx_guest_memfd = Some(unsafe { OwnedFd::from_raw_fd(guest_memfd) });
+        self.tdx_guest_memfd_size = Some(size);
+        Ok(())
+    }
+
+    /// Register an extra private TDX memory region, such as a TDVF firmware section.
+    #[cfg(target_arch = "x86_64")]
+    pub fn register_tdx_firmware_region(&mut self, region: GuestRegionMmap) -> Result<(), VmError> {
+        if !self.is_tdx() {
+            return Err(VmError::TdxFirmwareRegionOnNonTdx);
+        }
+        let region_end = region
+            .start_addr()
+            .raw_value()
+            .checked_add(region.len())
+            .ok_or(VmError::TdxFirmwareMemoryRange)?;
+        if region_end > self.tdx_guest_memfd_size.unwrap_or_default() {
+            return Err(VmError::TdxFirmwareMemoryRange);
+        }
+        let next_slot = self
+            .next_kvm_slot(1)
+            .ok_or(VmError::NotEnoughMemorySlots(self.common.max_memslots))?;
+        let region = Arc::new(GuestRegionMmapExt::dram_from_mmap_region(region, next_slot));
+        self.register_memory_region(region)
+    }
+
+    /// Initialize a registered private TDX region from its userspace staging mapping.
+    #[cfg(target_arch = "x86_64")]
+    pub fn initialize_tdx_private_region(
+        &self,
+        vcpu: &Vcpu,
+        guest_addr: GuestAddress,
+        size: u64,
+        measure: bool,
+    ) -> Result<(), VmError> {
+        let source = self
+            .guest_memory()
+            .get_slice(
+                guest_addr,
+                usize::try_from(size).expect("TDX region fits usize"),
+            )
+            .map_err(VmError::TdxGuestMemory)?;
+        let source_addr = source.ptr_guard().as_ptr() as u64;
+        crate::vstate::tdx::initialize_memory_region(
+            &vcpu.kvm_vcpu.fd,
+            source_addr,
+            guest_addr.raw_value(),
+            size,
+            measure,
+        )
+        .map_err(|error| VmError::Arch(KvmVmError::TdxInitialization(error.to_string())))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn set_tdx_memory_region(&self, slot: &GuestMemorySlot<'_>) -> Result<(), VmError> {
+        let guest_memfd = self
+            .tdx_guest_memfd
+            .as_ref()
+            .expect("TDX guest_memfd is created before DRAM registration");
+        let guest_memfd_raw = u32::try_from(guest_memfd.as_raw_fd())
+            .expect("KVM guest_memfd descriptor is a nonnegative u32");
+        let region = kvm_userspace_memory_region2 {
+            slot: slot.slot,
+            flags: KVM_MEM_GUEST_MEMFD,
+            guest_phys_addr: slot.guest_addr.raw_value(),
+            memory_size: slot.slice.len() as u64,
+            userspace_addr: slot.slice.ptr_guard().as_ptr() as u64,
+            guest_memfd_offset: slot.guest_addr.raw_value(),
+            guest_memfd: guest_memfd_raw,
+            ..Default::default()
+        };
+        // SAFETY: The userspace address belongs to the live guest-memory staging region, the
+        // memfd belongs to this VM, and the slot does not overlap an existing KVM slot.
+        unsafe {
+            self.fd()
+                .set_user_memory_region2(region)
+                .map_err(VmError::TdxMemoryRegion)?;
+        }
+
+        self.fd()
+            .set_memory_attributes(kvm_memory_attributes {
+                address: slot.guest_addr.raw_value(),
+                size: slot.slice.len() as u64,
+                attributes: u64::from(KVM_MEMORY_ATTRIBUTE_PRIVATE),
+                flags: 0,
+            })
+            .map_err(VmError::TdxMemoryAttributes)
     }
 
     /// Register a new hotpluggable region to this [`KvmVm`].

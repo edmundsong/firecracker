@@ -13,6 +13,9 @@ pub mod memory;
 pub mod memory_slice;
 /// Resource manager for devices.
 pub mod resources;
+/// Minimal x86_64 KVM TDX ioctl bindings and wrappers.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod tdx;
 /// Module with Vcpu implementation.
 pub mod vcpu;
 /// Module with Vm implementation.

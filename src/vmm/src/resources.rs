@@ -28,7 +28,9 @@ use crate::vmm_config::drive::*;
 use crate::vmm_config::enclave::EnclaveConfig;
 use crate::vmm_config::entropy::*;
 use crate::vmm_config::instance_info::InstanceInfo;
-use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
+use crate::vmm_config::machine_config::{
+    GuestProtection, HugePageConfig, MachineConfig, MachineConfigError, MachineConfigUpdate,
+};
 use crate::vmm_config::memory_hotplug::{MemoryHotplugConfig, MemoryHotplugConfigError};
 use crate::vmm_config::metrics::{MetricsConfig, MetricsConfigError, init_metrics};
 use crate::vmm_config::mmds::{MmdsConfig, MmdsConfigError};
@@ -85,6 +87,14 @@ pub enum ResourcesError {
     DevicePassthroughWithBalloon,
     /// Passthrough devices are not compatible with pmem device
     DevicePassthroughWithPmem,
+    /// TDX guest protection requires `firmware_file_path` in the boot source.
+    TdxFirmwareRequired,
+    /// `firmware_file_path` is only valid when `guest_protection` is `tdx`.
+    FirmwareRequiresTdx,
+    /// TDX TD-Shim boot does not support an external initrd; use a kernel with a built-in initramfs.
+    TdxExternalInitrdUnsupported,
+    /// TDX guests do not support the configured feature: {0}
+    TdxUnsupportedFeature(&'static str),
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -299,6 +309,52 @@ impl VmResources {
 
     /// Validate the VM configuration for incompatibilities
     pub fn validate(&self) -> Result<(), ResourcesError> {
+        if self.machine_config.guest_protection == GuestProtection::Tdx {
+            if self.boot_source.config.firmware_file_path.is_none() {
+                return Err(ResourcesError::TdxFirmwareRequired);
+            }
+            if self.boot_source.config.initrd_path.is_some() {
+                return Err(ResourcesError::TdxExternalInitrdUnsupported);
+            }
+
+            let unsupported = [
+                (self.machine_config.smt, "SMT"),
+                (self.machine_config.cpu_template.is_some(), "CPU templates"),
+                (!self.block.devices.is_empty(), "block devices"),
+                (self.net_builder.iter().next().is_some(), "network devices"),
+                (self.vsock.get().is_some(), "vsock device"),
+                (self.entropy.get().is_some(), "entropy device"),
+                (!self.pmem.configs.is_empty(), "pmem devices"),
+                (self.balloon.get().is_some(), "balloon device"),
+                (self.memory_hotplug.is_some(), "memory hotplug"),
+                (
+                    !self.device_passthrough.configs.is_empty(),
+                    "device passthrough",
+                ),
+                (self.machine_config.track_dirty_pages, "dirty page tracking"),
+                (
+                    self.machine_config.huge_pages != HugePageConfig::None,
+                    "huge pages",
+                ),
+                (self.machine_config.pcie_hotplug_ports != 0, "PCIe hotplug"),
+                (self.pci_enabled, "PCI devices"),
+                (self.boot_timer, "boot timer device"),
+                (self.machine_config.mem_backend.is_some(), "memory backend"),
+            ];
+            if let Some((_, feature)) = unsupported.into_iter().find(|(present, _)| *present) {
+                return Err(ResourcesError::TdxUnsupportedFeature(feature));
+            }
+            #[cfg(feature = "gdb")]
+            if self.machine_config.gdb_socket_path.is_some() {
+                return Err(ResourcesError::TdxUnsupportedFeature("GDB"));
+            }
+            if self.enclave.is_some() {
+                return Err(ResourcesError::TdxUnsupportedFeature("Nitro Enclave mode"));
+            }
+        } else if self.boot_source.config.firmware_file_path.is_some() {
+            return Err(ResourcesError::FirmwareRequiresTdx);
+        }
+
         if !self.device_passthrough.configs.is_empty() {
             self.compatible_with_passthrough_device()?;
         }
@@ -777,7 +833,7 @@ mod tests {
     use crate::vmm_config::drive::{BlockBuilder, BlockDeviceConfig};
     use crate::vmm_config::machine_config::HugePageConfig::{Hugetlbfs2M, Transparent};
     use crate::vmm_config::machine_config::{
-        HugePageConfig, MAX_PCIE_HOTPLUG_PORTS, MachineConfig, MachineConfigError,
+        GuestProtection, HugePageConfig, MAX_PCIE_HOTPLUG_PORTS, MachineConfig, MachineConfigError,
     };
     use crate::vmm_config::net::{NetBuilder, NetworkInterfaceConfig};
     use crate::vmm_config::vsock::tests::default_config;
@@ -849,6 +905,7 @@ mod tests {
             builder: Some(BootConfig {
                 cmdline: None,
                 kernel_file: File::open(tmp_file.as_path()).unwrap(),
+                firmware_file: None,
                 initrd_file: Some(File::open(tmp_file.as_path()).unwrap()),
             }),
         }
@@ -874,6 +931,74 @@ mod tests {
             enclave: None,
             device_passthrough: Default::default(),
         }
+    }
+
+    fn minimal_tdx_resources() -> VmResources {
+        let mut resources = default_vm_resources();
+        resources.machine_config.guest_protection = GuestProtection::Tdx;
+        resources.boot_source.config.firmware_file_path = Some("/td-shim.bin".to_string());
+        resources.block = BlockBuilder::new();
+        resources.balloon = BalloonBuilder::new();
+        resources.net_builder = NetBuilder::new();
+        resources
+    }
+
+    #[test]
+    fn test_tdx_resource_validation() {
+        use crate::vmm_config::snapshot::MemBackendConfig;
+
+        let mut resources = minimal_tdx_resources();
+        resources.validate().unwrap();
+
+        resources.boot_source.config.firmware_file_path = None;
+        assert!(matches!(
+            resources.validate(),
+            Err(ResourcesError::TdxFirmwareRequired)
+        ));
+
+        resources.boot_source.config.firmware_file_path = Some("/td-shim.bin".to_string());
+        resources.boot_source.config.initrd_path = Some("/initrd.cpio".to_string());
+        assert!(matches!(
+            resources.validate(),
+            Err(ResourcesError::TdxExternalInitrdUnsupported)
+        ));
+        resources.boot_source.config.initrd_path = None;
+        resources.machine_config.track_dirty_pages = true;
+        assert!(matches!(
+            resources.validate(),
+            Err(ResourcesError::TdxUnsupportedFeature("dirty page tracking"))
+        ));
+
+        let mut ordinary = default_vm_resources();
+        ordinary.boot_source.config.firmware_file_path = Some("/td-shim.bin".to_string());
+        assert!(matches!(
+            ordinary.validate(),
+            Err(ResourcesError::FirmwareRequiresTdx)
+        ));
+
+        let mut with_device = minimal_tdx_resources();
+        with_device.block = default_blocks();
+        assert!(matches!(
+            with_device.validate(),
+            Err(ResourcesError::TdxUnsupportedFeature("block devices"))
+        ));
+
+        let mut with_boot_timer = minimal_tdx_resources();
+        with_boot_timer.boot_timer = true;
+        assert!(matches!(
+            with_boot_timer.validate(),
+            Err(ResourcesError::TdxUnsupportedFeature("boot timer device"))
+        ));
+
+        let mut with_host_backend = minimal_tdx_resources();
+        with_host_backend.machine_config.mem_backend = Some(MemBackendConfig {
+            backend_type: MemBackendType::SharedMemfd,
+            backend_path: std::path::PathBuf::from("/tmp/guest-memory"),
+        });
+        assert!(matches!(
+            with_host_backend.validate(),
+            Err(ResourcesError::TdxUnsupportedFeature("memory backend"))
+        ));
     }
 
     const HOTPLUG_CONFIG: MemoryHotplugConfig = MemoryHotplugConfig {
@@ -1818,6 +1943,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            guest_protection: Some(Default::default()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -2036,6 +2162,7 @@ mod tests {
         let cmdline = "reboot=k panic=1 pci=off nomodule 8250.nr_uarts=0";
         let expected_boot_cfg = BootSourceConfig {
             kernel_image_path: String::from(tmp_file.as_path().to_str().unwrap()),
+            firmware_file_path: None,
             initrd_path: Some(String::from(tmp_file.as_path().to_str().unwrap())),
             boot_args: Some(cmdline.to_string()),
         };

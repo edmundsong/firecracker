@@ -34,7 +34,9 @@ use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, Drive
 use crate::vmm_config::enclave::{EnclaveConfig, EnclaveConfigError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
 use crate::vmm_config::instance_info::InstanceInfo;
-use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
+use crate::vmm_config::machine_config::{
+    GuestProtection, MachineConfig, MachineConfigError, MachineConfigUpdate,
+};
 use crate::vmm_config::memory_hotplug::{
     MemoryHotplugConfig, MemoryHotplugConfigError, MemoryHotplugSizeUpdate,
 };
@@ -349,6 +351,8 @@ impl fmt::Debug for PrebootApiController<'_> {
 pub enum LoadSnapshotError {
     /// Loading a microVM snapshot not allowed after configuring boot-specific resources.
     LoadSnapshotNotAllowed,
+    /// TDX guests do not support snapshot restore.
+    TdxNotSupported,
     /// Failed to restore from snapshot: {0}
     RestoreFromSnapshot(#[from] RestoreFromSnapshotError),
     /// Failed to resume microVM: {0}
@@ -744,6 +748,10 @@ impl<'a> PrebootApiController<'a> {
     ) -> Result<VmmData, LoadSnapshotError> {
         let load_start = Instant::now();
 
+        if self.vm_resources.machine_config.guest_protection == GuestProtection::Tdx {
+            return Err(LoadSnapshotError::TdxNotSupported);
+        }
+
         if self.boot_path {
             let err = LoadSnapshotError::LoadSnapshotNotAllowed;
             info!("{}", err);
@@ -798,6 +806,19 @@ impl RuntimeApiController {
         event_manager: &mut EventManager,
     ) -> Result<VmmData, VmmActionError> {
         use self::VmmAction::*;
+        if self
+            .vmm
+            .lock()
+            .expect("Poisoned lock")
+            .machine_config
+            .guest_protection
+            == GuestProtection::Tdx
+            && let Some(feature) = tdx_unsupported_runtime_feature(&request)
+        {
+            return Err(VmmActionError::NotSupported(format!(
+                "TDX guests do not support {feature}"
+            )));
+        }
         match request {
             // Supported operations allowed post-boot.
             CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
@@ -1157,6 +1178,26 @@ impl RuntimeApiController {
     }
 }
 
+fn tdx_unsupported_runtime_feature(action: &VmmAction) -> Option<&'static str> {
+    use VmmAction::*;
+    match action {
+        InsertBlockDevice(_) | UpdateBlockDevice(_) => Some("block devices"),
+        InsertPmemDevice(_) | UpdatePmemDevice(_) => Some("pmem devices"),
+        InsertNetworkDevice(_) | UpdateNetworkInterface(_) => Some("network devices"),
+        InsertPassthroughDevice(_) | HotUnplugPassthroughDevice(_, _) => Some("device passthrough"),
+        HotUnplugDevice(_, _) => Some("virtio devices"),
+        UpdateMemoryHotplugSize(_) | GetMemoryHotplugStatus => Some("memory hotplug"),
+        UpdateBalloon(_) | UpdateBalloonStatistics(_) | GetBalloonConfig | GetBalloonStats => {
+            Some("ballooning")
+        }
+        StartFreePageHinting(_) | GetFreePageHintingStatus | StopFreePageHinting => {
+            Some("free page hinting")
+        }
+        SendCtrlAltDel => Some("legacy keyboard interrupts"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1164,6 +1205,7 @@ mod tests {
     use super::*;
     use crate::HTTP_MAX_PAYLOAD_SIZE;
     use crate::builder::tests::default_vmm;
+    use crate::devices::virtio::device::VirtioDeviceType;
     use crate::mmds::data_store::MmdsVersion;
     use crate::seccomp::BpfThreadMap;
     use crate::vmm_config::snapshot::{
@@ -1208,6 +1250,44 @@ mod tests {
             preboot_request(VmmAction::GetVmMachineConfig).unwrap(),
             VmmData::MachineConfiguration(MachineConfig::default())
         );
+    }
+
+    #[test]
+    fn test_tdx_snapshot_operations_are_rejected() {
+        let mut resources = VmResources::default();
+        resources.machine_config.guest_protection = GuestProtection::Tdx;
+        let mut event_manager = EventManager::new().unwrap();
+        let seccomp_filters = BpfThreadMap::new();
+        let mut preboot = default_preboot(&mut resources, &mut event_manager, &seccomp_filters);
+        let load_params = LoadSnapshotParams {
+            snapshot_path: PathBuf::new(),
+            mem_backend: MemBackendConfig {
+                backend_type: MemBackendType::SharedMemfd,
+                backend_path: PathBuf::new(),
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: Vec::new(),
+            vsock_override: None,
+            drive_overrides: Vec::new(),
+            pmem_overrides: Vec::new(),
+            clock_realtime: false,
+            huge_pages: SnapshotLoadHugePageConfig::None,
+        };
+        assert!(matches!(
+            preboot.handle_preboot_request(VmmAction::LoadSnapshot(load_params)),
+            Err(VmmActionError::LoadSnapshot(
+                LoadSnapshotError::TdxNotSupported
+            ))
+        ));
+
+        let mut vmm = default_vmm();
+        vmm.machine_config.guest_protection = GuestProtection::Tdx;
+        assert!(matches!(
+            vmm.can_snapshot(SnapshotType::Full),
+            Err(crate::persist::MicrovmStateError::NotAllowed(message))
+                if message.contains("TDX")
+        ));
     }
 
     #[test]
@@ -1424,6 +1504,39 @@ mod tests {
         let mut runtime = RuntimeApiController::new(vmm.clone());
         let mut event_manager = EventManager::new().unwrap();
         runtime.handle_request(request, &mut event_manager)
+    }
+
+    fn tdx_runtime_request(request: VmmAction) -> Result<VmmData, VmmActionError> {
+        let mut vmm = default_vmm();
+        vmm.machine_config.guest_protection = GuestProtection::Tdx;
+        let vmm = Arc::new(Mutex::new(vmm));
+        let mut runtime = RuntimeApiController::new(vmm);
+        let mut event_manager = EventManager::new().unwrap();
+        runtime.handle_request(request, &mut event_manager)
+    }
+
+    #[test]
+    fn test_tdx_rejects_unsupported_runtime_device_and_lifecycle_actions() {
+        let requests = [
+            (
+                VmmAction::HotUnplugDevice((VirtioDeviceType::Block, String::from("blk0")), false),
+                "virtio devices",
+            ),
+            (
+                VmmAction::HotUnplugPassthroughDevice(String::from("vfio0"), false),
+                "device passthrough",
+            ),
+            (VmmAction::GetMemoryHotplugStatus, "memory hotplug"),
+            (VmmAction::GetBalloonConfig, "ballooning"),
+            (VmmAction::SendCtrlAltDel, "legacy keyboard interrupts"),
+        ];
+
+        for (request, feature) in requests {
+            assert!(matches!(
+                tdx_runtime_request(request),
+                Err(VmmActionError::NotSupported(message)) if message.contains(feature)
+            ));
+        }
     }
 
     #[test]

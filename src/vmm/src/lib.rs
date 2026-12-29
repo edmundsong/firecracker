@@ -106,6 +106,9 @@ pub mod seccomp;
 pub mod signal_handler;
 /// Serialization and deserialization facilities
 pub mod snapshot;
+/// Minimal Intel TDX guest boot support.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod tdx;
 /// Utility functions for integration and benchmark testing
 pub mod test_utils;
 /// Utility functions and struct
@@ -164,7 +167,7 @@ use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::enclave::EnclaveConfig;
 use crate::vmm_config::entropy::EntropyDeviceConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
-use crate::vmm_config::machine_config::MachineConfig;
+use crate::vmm_config::machine_config::{GuestProtection, MachineConfig};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfig;
 use crate::vmm_config::net::NetworkInterfaceConfig;
@@ -471,6 +474,12 @@ impl Vmm {
 
     /// Check if the VMM can be snapshotted
     pub fn can_snapshot(&self, snapshot_type: SnapshotType) -> Result<(), MicrovmStateError> {
+        if self.machine_config.guest_protection == GuestProtection::Tdx {
+            return Err(MicrovmStateError::NotAllowed(
+                "TDX guests do not support snapshots".into(),
+            ));
+        }
+
         if self.vm.as_kvm().is_none() {
             return Err(MicrovmStateError::NotAllowed(
                 "snapshot requires KVM".into(),

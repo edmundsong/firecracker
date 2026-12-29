@@ -29,7 +29,7 @@ use crate::vmm_config::boot_source::{
 };
 use crate::vmm_config::enclave::{EnclaveConfig, EnclaveNumaNode};
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
-use crate::vmm_config::machine_config::{HugePageConfig, MachineConfig};
+use crate::vmm_config::machine_config::{GuestProtection, HugePageConfig, MachineConfig};
 use crate::vstate::vm::Vm;
 use crate::{EventManager, Vmm};
 
@@ -192,6 +192,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         huge_pages,
         pcie_hotplug_ports,
         mem_backend,
+        guest_protection,
         #[cfg(feature = "gdb")]
         gdb_socket_path,
     } = machine_config;
@@ -208,6 +209,10 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         (*huge_pages != HugePageConfig::None, "huge_pages"),
         (*pcie_hotplug_ports != 0, "pcie_hotplug_ports"),
         (mem_backend.is_some(), "mem_backend"),
+        (
+            *guest_protection != GuestProtection::None,
+            "guest_protection",
+        ),
     ] {
         if present {
             return Err(EnclaveBuilderError::UnsupportedFeature(name));

@@ -43,6 +43,20 @@ impl Kvm {
         Ok(Kvm::init_arch(kvm_fd, kvm_cap_modifiers)?)
     }
 
+    /// Whether the host KVM stack advertises support for Intel TDX VMs.
+    #[cfg(target_arch = "x86_64")]
+    pub fn supports_tdx_vm(&self) -> bool {
+        Self::supports_tdx_vm_type_mask(
+            self.fd
+                .check_extension_raw(u64::from(kvm_bindings::KVM_CAP_VM_TYPES)),
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn supports_tdx_vm_type_mask(vm_types: i32) -> bool {
+        u32::try_from(vm_types).is_ok_and(|mask| mask & (1 << kvm_bindings::KVM_X86_TDX_VM) != 0)
+    }
+
     fn combine_capabilities(kvm_cap_modifiers: &[KvmCapability]) -> Vec<u32> {
         let mut total_caps = Self::DEFAULT_CAPABILITIES.to_vec();
         for modifier in kvm_cap_modifiers.iter() {
@@ -111,5 +125,15 @@ pub(crate) mod tests {
         let combined_caps = Kvm::combine_capabilities(&additional_capabilities);
         assert!(combined_caps.contains(&kvm_bindings::KVM_CAP_IOMMU));
         assert!(!combined_caps.contains(&kvm_bindings::KVM_CAP_IOEVENTFD));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_tdx_vm_type_support_check() {
+        let tdx_vm_type = 1 << kvm_bindings::KVM_X86_TDX_VM;
+        assert!(Kvm::supports_tdx_vm_type_mask(tdx_vm_type));
+        assert!(!Kvm::supports_tdx_vm_type_mask(0));
+        assert!(!Kvm::supports_tdx_vm_type_mask(-1));
+        assert!(!Kvm::supports_tdx_vm_type_mask(1));
     }
 }

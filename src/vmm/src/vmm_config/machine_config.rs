@@ -42,6 +42,8 @@ pub enum MachineConfigError {
     PcieHotplugPortsRequirePci,
     /// Only the `SharedMemfd` backend type is valid for `mem_backend` in the machine configuration.
     InvalidMemBackend,
+    /// TDX guest protection is only supported on x86_64.
+    TdxUnsupportedArchitecture,
 }
 
 /// Describes the possible (huge)page configurations for a microVM's memory.
@@ -55,6 +57,21 @@ pub enum HugePageConfig {
     /// Back guest memory by 2MB hugetlbfs pages
     #[serde(rename = "2M")]
     Hugetlbfs2M,
+}
+
+/// Guest protection mode for a KVM microVM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestProtection {
+    /// Run as an ordinary KVM microVM.
+    #[default]
+    None,
+    /// Run as an Intel Trust Domain on a TDX-capable host.
+    Tdx,
+}
+
+fn is_default_guest_protection(protection: &GuestProtection) -> bool {
+    *protection == GuestProtection::None
 }
 
 impl HugePageConfig {
@@ -152,6 +169,9 @@ pub struct MachineConfig {
     /// `PUT /snapshot/load`, of any type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_backend: Option<MemBackendConfig>,
+    /// Guest protection mode. Defaults to an ordinary KVM microVM.
+    #[serde(default, skip_serializing_if = "is_default_guest_protection")]
+    pub guest_protection: GuestProtection,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +216,7 @@ impl Default for MachineConfig {
             huge_pages: HugePageConfig::None,
             pcie_hotplug_ports: 0,
             mem_backend: None,
+            guest_protection: GuestProtection::None,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         }
@@ -237,6 +258,9 @@ pub struct MachineConfigUpdate {
     /// `"mem_backend": null`.
     #[serde(default, deserialize_with = "deserialize_some")]
     pub mem_backend: Option<Option<MemBackendConfig>>,
+    /// Guest protection mode. `None` leaves the current mode unchanged.
+    #[serde(default)]
+    pub guest_protection: Option<GuestProtection>,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default)]
@@ -273,6 +297,7 @@ impl From<MachineConfig> for MachineConfigUpdate {
             huge_pages: Some(cfg.huge_pages),
             pcie_hotplug_ports: Some(cfg.pcie_hotplug_ports),
             mem_backend: Some(cfg.mem_backend),
+            guest_protection: Some(cfg.guest_protection),
             #[cfg(feature = "gdb")]
             gdb_socket_path: cfg.gdb_socket_path,
         }
@@ -351,6 +376,12 @@ impl MachineConfig {
             return Err(MachineConfigError::InvalidMemBackend);
         }
 
+        let guest_protection = update.guest_protection.unwrap_or(self.guest_protection);
+        #[cfg(target_arch = "aarch64")]
+        if guest_protection == GuestProtection::Tdx {
+            return Err(MachineConfigError::TdxUnsupportedArchitecture);
+        }
+
         Ok(MachineConfig {
             vcpu_count,
             mem_size_mib,
@@ -360,6 +391,7 @@ impl MachineConfig {
             huge_pages: page_config,
             pcie_hotplug_ports,
             mem_backend,
+            guest_protection,
             #[cfg(feature = "gdb")]
             gdb_socket_path: update.gdb_socket_path.clone(),
         })
@@ -533,6 +565,41 @@ mod tests {
             !serde_json::to_string(&MachineConfig::default())
                 .unwrap()
                 .contains("mem_backend")
+        );
+    }
+
+    #[test]
+    fn test_guest_protection_default_and_tdx_update() {
+        use super::GuestProtection;
+
+        let default_config = MachineConfig::default();
+        assert_eq!(default_config.guest_protection, GuestProtection::None);
+        assert!(
+            !serde_json::to_string(&default_config)
+                .unwrap()
+                .contains("guest_protection")
+        );
+
+        let update: MachineConfigUpdate =
+            serde_json::from_str(r#"{"guest_protection":"tdx"}"#).unwrap();
+        assert_eq!(update.guest_protection, Some(GuestProtection::Tdx));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tdx_config = default_config.update(&update).unwrap();
+            assert_eq!(tdx_config.guest_protection, GuestProtection::Tdx);
+            let encoded = serde_json::to_string(&tdx_config).unwrap();
+            assert!(encoded.contains(r#""guest_protection":"tdx""#));
+            assert_eq!(
+                serde_json::from_str::<MachineConfig>(&encoded)
+                    .unwrap()
+                    .guest_protection,
+                GuestProtection::Tdx
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            default_config.update(&update),
+            Err(MachineConfigError::TdxUnsupportedArchitecture)
         );
     }
 }

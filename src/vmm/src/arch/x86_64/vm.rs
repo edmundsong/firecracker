@@ -2,18 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt;
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
-    KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_PMU_CAPABILITY, KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC,
-    KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_PIT_SPEAKER_DUMMY, KVM_PMU_CAP_DISABLE,
-    MsrList, kvm_clock_data, kvm_enable_cap, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
+    KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_EXIT_HYPERCALL, KVM_CAP_PMU_CAPABILITY,
+    KVM_CAP_SPLIT_IRQCHIP, KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER,
+    KVM_IRQCHIP_PIC_SLAVE, KVM_PIT_SPEAKER_DUMMY, KVM_PMU_CAP_DISABLE, KVM_X86_TDX_VM, MsrList,
+    kvm_clock_data, kvm_enable_cap, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
 };
 use kvm_ioctls::{Cap, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VmFd};
 use serde::{Deserialize, Serialize};
 use utils::time::{ClockType, get_time_ns};
 
-use crate::VmmError;
 use crate::arch::x86_64::generated::msr_index::{
     MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, MSR_F15H_PERF_CTL0, MSR_K7_EVNTSEL0,
 };
@@ -29,6 +30,7 @@ use crate::vstate::memory::{GuestMemoryExtension, GuestMemoryState};
 use crate::vstate::resources::{ResourceAllocator, ResourceAllocatorState};
 use crate::vstate::vcpu::VcpuState;
 use crate::vstate::vm::{VmCommon, VmError};
+use crate::{Vcpu, VmmError};
 
 /// Error type for [`KvmVm::restore_state`]
 #[allow(missing_docs)]
@@ -69,6 +71,12 @@ pub enum KvmVmError {
     EnableExceptionPayload(kvm_ioctls::Error),
     /// Failed to restore resource allocator: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
+    /// Failed to initialize the TDX VM: {0}
+    TdxInitialization(String),
+    /// Failed to enable split irqchip for a TDX VM: {0}
+    EnableSplitIrqchip(kvm_ioctls::Error),
+    /// Failed to enable the TDX map-GPA hypercall: {0}
+    EnableTdxHypercall(kvm_ioctls::Error),
 }
 
 /// Guest clocks of a restored snapshot, kept to restore them again when the vCPUs are resumed.
@@ -85,6 +93,12 @@ struct DeferredClocks {
 pub struct KvmVm {
     /// Architecture independent parts of a vm
     pub common: VmCommon,
+    /// Whether this is an Intel TDX VM.
+    tdx: bool,
+    /// KVM guest_memfd backing private TDX guest RAM.
+    pub(crate) tdx_guest_memfd: Option<OwnedFd>,
+    /// Size of the guest_memfd, used to validate additional firmware slots.
+    pub(crate) tdx_guest_memfd_size: Option<u64>,
     msrs_to_save: MsrList,
     /// Size in bytes requiring to hold the dynamically-sized `kvm_xsave` struct.
     ///
@@ -99,10 +113,33 @@ pub struct KvmVm {
 impl KvmVm {
     /// Create a new `KvmVm` struct.
     pub fn new(kvm: Kvm) -> Result<KvmVm, VmError> {
-        let common = Self::create_common(kvm)?;
-        Self::disable_pmu(&common.fd)?;
-        Self::filter_amd_pmu_msrs(&common.fd)?;
-        Self::enable_exception_payload(&common.fd)?;
+        let common = Self::create_common_with_vm_type(kvm, None)?;
+        Self::from_common(common, false)
+    }
+
+    /// Create and initialize a TDX VM with the host's baseline supported CPUID.
+    pub fn new_tdx(kvm: Kvm) -> Result<KvmVm, VmError> {
+        let common = Self::create_common_with_vm_type(kvm, Some(u64::from(KVM_X86_TDX_VM)))?;
+        crate::vstate::tdx::initialize_vm(&common.fd, &common.kvm.supported_cpuid)
+            .map_err(|err| KvmVmError::TdxInitialization(err.to_string()))?;
+        let map_gpa_range = kvm_enable_cap {
+            cap: KVM_CAP_EXIT_HYPERCALL,
+            args: [1 << crate::vstate::tdx::KVM_HC_MAP_GPA_RANGE, 0, 0, 0],
+            ..Default::default()
+        };
+        common
+            .fd
+            .enable_cap(&map_gpa_range)
+            .map_err(KvmVmError::EnableTdxHypercall)?;
+        Self::from_common(common, true)
+    }
+
+    fn from_common(common: VmCommon, tdx: bool) -> Result<KvmVm, VmError> {
+        if !tdx {
+            Self::disable_pmu(&common.fd)?;
+            Self::filter_amd_pmu_msrs(&common.fd)?;
+            Self::enable_exception_payload(&common.fd)?;
+        }
 
         let msrs_to_save = common
             .kvm
@@ -115,34 +152,67 @@ impl KvmVm {
         // https://github.com/torvalds/linux/commit/be50b2065dfa3d88428fdfdc340d154d96bf6848
         //
         // Cache the value in order not to call it at each vCPU creation.
-        let xsave2_size = match common.fd.check_extension_int(Cap::Xsave2) {
+        let xsave2_size = match (tdx, common.fd.check_extension_int(Cap::Xsave2)) {
+            (true, _) => None,
             // Catch all negative values just in case although the possible negative return value
             // of ioctl() is only -1.
-            ..=-1 => {
+            (false, ..=-1) => {
                 return Err(VmError::Arch(KvmVmError::CheckCapability(
                     Cap::Xsave2,
                     vmm_sys_util::errno::Error::last(),
                 )));
             }
-            0 => None,
+            (false, 0) => None,
             // SAFETY: Safe because negative values are handled above.
-            ret => Some(usize::try_from(ret).unwrap()),
+            (false, ret) => Some(usize::try_from(ret).unwrap()),
         };
 
-        common
-            .fd
-            .set_tss_address(u64_to_usize(crate::arch::x86_64::layout::KVM_TSS_ADDRESS))
-            .map_err(KvmVmError::SetTssAddress)?;
+        if !tdx {
+            common
+                .fd
+                .set_tss_address(u64_to_usize(crate::arch::x86_64::layout::KVM_TSS_ADDRESS))
+                .map_err(KvmVmError::SetTssAddress)?;
+        }
 
         let pio_bus = Arc::new(Bus::new());
 
         Ok(KvmVm {
             common,
+            tdx,
+            tdx_guest_memfd: None,
+            tdx_guest_memfd_size: None,
             msrs_to_save,
             xsave2_size,
             pio_bus,
             deferred_clocks: Mutex::new(None),
         })
+    }
+
+    /// Whether this VM uses the TDX protected guest lifecycle.
+    pub fn is_tdx(&self) -> bool {
+        self.tdx
+    }
+
+    /// Initializes all TDX vCPUs with the GPA of their shared TD HOB.
+    pub fn initialize_tdx_vcpus(&self, vcpus: &[Vcpu], td_hob_gpa: u64) -> Result<(), VmError> {
+        if !self.tdx {
+            return Ok(());
+        }
+        for vcpu in vcpus {
+            vcpu.kvm_vcpu
+                .init_tdx(td_hob_gpa)
+                .map_err(|error| VmError::TdxVcpuInit(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Finalizes TDX initial memory measurement and permits vCPU execution.
+    pub fn finalize_tdx_vm(&self) -> Result<(), VmError> {
+        if self.tdx {
+            crate::vstate::tdx::finalize_vm(self.fd())
+                .map_err(|error| VmError::TdxFinalize(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Disables the guest PMU.
@@ -340,6 +410,19 @@ impl KvmVm {
 
     /// Creates the irq chip and an in-kernel device model for the PIT.
     pub fn setup_irqchip(&self) -> Result<(), KvmVmError> {
+        if self.tdx {
+            let split_irqchip = kvm_enable_cap {
+                cap: KVM_CAP_SPLIT_IRQCHIP,
+                // No userspace IOAPIC is implemented, so reserve no IOAPIC routes.
+                args: [0, 0, 0, 0],
+                ..Default::default()
+            };
+            return self
+                .fd()
+                .enable_cap(&split_irqchip)
+                .map_err(KvmVmError::EnableSplitIrqchip);
+        }
+
         self.fd()
             .create_irq_chip()
             .map_err(KvmVmError::VmSetIrqChip)?;

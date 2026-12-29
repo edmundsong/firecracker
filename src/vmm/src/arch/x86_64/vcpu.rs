@@ -126,6 +126,8 @@ pub enum KvmVcpuError {
     VcpuSetVcpuEvents(kvm_ioctls::Error),
     /// Failed to set KVM vcpu shadow stack pointer: {0}
     VcpuSetGuestSsp(errno::Error),
+    /// Failed to initialize the TDX vCPU: {0}
+    TdxInit(String),
     /// Failed to set KVM vcpu xcrs: {0}
     VcpuSetXcrs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu xsave: {0}
@@ -209,7 +211,11 @@ impl KvmVcpu {
             .fd()
             .create_vcpu(index.into())
             .map_err(KvmVcpuError::VcpuFd)?;
-        let tsc_offset_attr = Self::probe_tsc_offset_attr(&kvm_vcpu);
+        let tsc_offset_attr = if vm.is_tdx() {
+            false
+        } else {
+            Self::probe_tsc_offset_attr(&kvm_vcpu)
+        };
 
         Ok(KvmVcpu {
             index,
@@ -218,8 +224,19 @@ impl KvmVcpu {
             msrs_to_save: vm.msrs_to_save().to_vec(),
             xsave2_size: vm.xsave2_size(),
             tsc_offset_attr,
-            kvm_has_nested_virt: cpuid_has_nested_virt(&vm.kvm().supported_cpuid),
+            kvm_has_nested_virt: !vm.is_tdx() && cpuid_has_nested_virt(&vm.kvm().supported_cpuid),
         })
+    }
+
+    /// Initializes this vCPU as a TD vCPU, passing the TD HOB GPA in RCX.
+    pub fn init_tdx(&self, td_hob_gpa: u64) -> Result<(), KvmVcpuError> {
+        crate::vstate::tdx::vcpu_command(
+            &self.fd,
+            crate::vstate::tdx::TdxCommandId::InitVcpu,
+            0,
+            td_hob_gpa,
+        )
+        .map_err(|error| KvmVcpuError::TdxInit(error.to_string()))
     }
 
     /// Normalizes and configures CPUID for this vCPU.
@@ -258,6 +275,19 @@ impl KvmVcpu {
             .map_err(KvmVcpuConfigureError::SetCpuid)?;
 
         Ok(kvm_cpuid)
+    }
+
+    /// Install the CPUID values returned by `KVM_TDX_GET_CPUID` without
+    /// applying the ordinary host CPU normalization path.
+    pub fn configure_tdx_cpuid(
+        &self,
+        entries: &[kvm_bindings::kvm_cpuid_entry2],
+    ) -> Result<(), KvmVcpuError> {
+        let mut cpuid = CpuId::new(entries.len()).map_err(KvmVcpuError::Fam)?;
+        cpuid.as_mut_slice().copy_from_slice(entries);
+        self.fd
+            .set_cpuid2(&cpuid)
+            .map_err(KvmVcpuError::VcpuSetCpuid)
     }
 
     /// Configures CPU template and Linux boot MSRs for this vCPU.

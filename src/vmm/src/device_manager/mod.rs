@@ -102,6 +102,9 @@ pub enum AttachDeviceError {
     MmioTransport(#[from] MmioError),
     /// Error inserting device in bus: {0}
     Bus(#[from] BusError),
+    #[cfg(target_arch = "x86_64")]
+    /// Legacy device manager error: {0}
+    LegacyDevice(#[from] LegacyDeviceError),
     /// Error while registering ACPI with KVM: {0}
     AttachAcpiDevice(#[from] ACPIDeviceError),
     #[cfg(target_arch = "aarch64")]
@@ -233,6 +236,7 @@ impl DeviceManager {
         let mut legacy_devices = PortIODeviceManager {
             stdio_serial: serial,
             i8042,
+            tdx: vm.is_tdx(),
         };
         legacy_devices.register_devices(vm)?;
         Ok(legacy_devices)
@@ -1111,6 +1115,7 @@ pub(crate) mod tests {
             i8042: Arc::new(Mutex::new(
                 I8042Device::new(EventFd::new(libc::EFD_NONBLOCK).unwrap()).unwrap(),
             )),
+            tdx: false,
         };
 
         DeviceManager {

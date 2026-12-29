@@ -106,6 +106,10 @@ pub enum ConfigurationError {
     VcpuConfigure(#[from] KvmVcpuConfigureError),
     /// Error configuring ACPI: {0}
     Acpi(#[from] crate::acpi::AcpiError),
+    /// Failed to get TDX-vCPU CPUID: {0}
+    TdxCpuid(String),
+    /// Failed to install TDX-vCPU CPUID: {0}
+    TdxVcpuConfigure(String),
 }
 
 /// Largest guest memory size that fits in the address space alongside the MMIO gaps.
@@ -199,6 +203,7 @@ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Opti
 /// 7. Set each vCPU's MSRs with `KVM_SET_MSRS`.
 ///
 /// The remaining Linux boot state is configured after CPU configuration.
+#[allow(clippy::too_many_arguments)]
 fn configure_vcpus_for_boot(
     kvm: &Kvm,
     vcpus: &mut [Vcpu],
@@ -233,6 +238,24 @@ fn configure_vcpus_for_boot(
         vcpu.kvm_vcpu.configure_boot_state(guest_mem, entry_point)?;
     }
 
+    Ok(())
+}
+
+/// Configure only the CPUID accepted by the TDX module; TDVF owns Linux's boot registers.
+pub fn configure_vcpus_for_tdx_boot(
+    vm: &KvmVm,
+    vcpus: &mut [Vcpu],
+    _vcpu_count: u8,
+    _smt: bool,
+) -> Result<(), ConfigurationError> {
+    assert!(vm.is_tdx(), "TDX vCPU configuration requires a TDX VM");
+    for vcpu in vcpus {
+        let cpuid = crate::vstate::tdx::get_vcpu_cpuid(&vcpu.kvm_vcpu.fd)
+            .map_err(|error| ConfigurationError::TdxCpuid(error.to_string()))?;
+        vcpu.kvm_vcpu
+            .configure_tdx_cpuid(&cpuid)
+            .map_err(|error| ConfigurationError::TdxVcpuConfigure(error.to_string()))?;
+    }
     Ok(())
 }
 
