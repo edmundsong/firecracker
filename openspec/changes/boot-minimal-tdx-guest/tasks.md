@@ -42,7 +42,7 @@ post-parse warning is documented and is not treated as an invalid initial
 handoff. The serial VMM unit suite passed 1,147 tests on the final rerun. The
 TDX API parsing test, seccomp policy validation, checkstyle, checkbuild/clippy,
 and `git diff --check` also passed. See
-`docs/tdx/tdx-tdshim-test-summary.md` for commands and diagnostic evidence.
+`docs/tdx-support.md` for the consolidated test results and MADT-warning explanation.
 
 The ACPI unit test verifies the generated one-vCPU MADT is 52 bytes with a zero
 checksum, and the TD HOB test verifies those same checksummed bytes are preserved

@@ -72,10 +72,20 @@ build and clippy checks:
 tools/devtool checkbuild --all
 ```
 
+The experimental Nix build under `cc-build/` pins nixpkgs, Rust, Linux,
+TD-Shim, and the TD-Shim `ring` dependency. In the recorded development
+environment, `nix flake check`, the artifact build, a repeat kernel build, and
+the hardware-gated Firecracker TDX smoke test passed. The test command is
+`nix run .#test-tdx -- ..` from `cc-build/`; it needs a TDX-capable host. The
+included `manifest.json` is artifact-integrity metadata only: it is not a
+TDX measurement model, attestation quote, or signed release manifest. See
+[`cc-build/README.md`](../cc-build/README.md) for reproduction steps, exact
+recorded hashes, and limitations.
+
 ## Build a TD-Shim image
 
 TD-Shim is an external, operator-supplied project. Use a pinned TD-Shim source
-revision, its pinned Rust toolchain, NASM, and the `x86_64-unknown-none` target.
+revision, a pinned Rust toolchain, NASM, and the `x86_64-unknown-none` target.
 Initialize its submodules and run its preparation script as described by the
 TD-Shim README. The payload section must be large enough for the complete test
 kernel; the upstream default may be too small.
@@ -212,9 +222,10 @@ The essential API settings are:
 ```
 
 TDX-specific required flags `pci=off` and `swiotlb=0,noforce` are appended by
-Firecracker. Do not configure devices or an external initrd. Under jailer, make
-both images available within the jailer's resource setup, as with other boot
-artifacts.
+Firecracker **after** operator-supplied boot arguments. This ordering prevents
+custom arguments from re-enabling PCI or SWIOTLB. Do not configure devices or
+an external initrd. Under jailer, make both images available within the
+jailer's resource setup, as with other boot artifacts.
 
 ## Run the hardware-gated test
 
@@ -236,7 +247,23 @@ On the tested TDX host this test passed and observed `TDX_BOOT_OK`. Generated
 TD-Shim and kernel artifacts are local test inputs; they are not checked in or
 built by Firecracker.
 
-## Known Linux MADT warning
+## Test results and known Linux MADT warning
+
+Validation recorded for this implementation:
+
+- Full serial VMM library test suite: **1,147 passed, 0 failed** on the final
+  rerun. An earlier parallel run had TAP `EBUSY` failures; the serial rerun
+  passed.
+- Targeted TDX metadata, HOB, ACPI, boot-protocol, resource-validation, and
+  SEPT-VE tests passed; the TDX API parsing test passed.
+- Seccomp policy validation: **4 passed**.
+- `tools/devtool checkstyle --no-clippy`: **21 passed, 4 skipped**.
+- `tools/devtool checkbuild --all`: passed for x86_64 and aarch64; clippy with
+  warnings denied passed.
+- TDX-host-gated integration test: **1 passed**. It booted through the built-in
+  initramfs and observed `TDX_BOOT_OK` on serial. This proves userspace boot on
+  the tested host, not attestation or remote acceptance.
+- `git diff --check`: passed.
 
 The tested Linux kernel logs:
 
@@ -245,13 +272,15 @@ ACPI BIOS Warning (bug): Incorrect checksum in table [APIC] - 0x24, should be 0x
 ```
 
 This warning is caused by Linux's MP wakeup handling, not by an invalid initial
-Firecracker-to-TD-Shim checksum handoff. TD-Shim appends a version-0 MP wakeup
-entry with a valid mailbox address. Linux caches that address and then clears
-the MADT field to disable CPU offlining because the version-0 entry has no reset
-vector. ACPICA later checks the mutated table. The acceptance test requires the
-userspace marker; Firecracker's checksum tests validate the original MADT bytes
-and their exact HOB serialization. The warning remains documented rather than
-being treated as a failed boot.
+Firecracker-to-TD-Shim checksum handoff. Firecracker generates and serializes a
+52-byte MADT with a valid checksum; unit tests verify the original bytes and
+exact HOB serialization. TD-Shim appends a version-0 MP wakeup entry, producing
+a valid 68-byte MADT. Linux caches the entry's mailbox address, then clears the
+MADT field to disable CPU offlining because that entry has no reset vector.
+ACPICA later checks the mutated table, which causes the warning. The test
+acceptance criterion therefore validates the initial handoff bytes and requires
+the userspace marker; it does not require a warning-free post-parse log.
 
-For the full implementation history, diagnostic evidence, and validation
-results, see [`tdx/tdx-tdshim-test-summary.md`](tdx/tdx-tdshim-test-summary.md).
+The pinned Nix artifact build, repeat kernel build, and `nix flake check` results
+are documented with exact commands and artifact hashes in
+[`cc-build/README.md`](../cc-build/README.md).
